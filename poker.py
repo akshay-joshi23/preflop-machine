@@ -5,9 +5,12 @@ Attaches to an existing Chrome session via remote debugging port.
 """
 
 import argparse
+import atexit
 import json
 import os
 import pathlib
+import signal
+import subprocess
 import sys
 import time
 
@@ -29,9 +32,11 @@ PLAYABLE_SUITED = {
     ('A', 'K'), ('A', 'Q'), ('A', 'J'), ('A', 'T'),
     ('K', 'Q'), ('K', 'J'), ('K', 'T'),
     ('Q', 'J'), ('J', 'T'), ('T', '9'), ('9', '8'),
+    ('7', '2'),
 }
 PLAYABLE_OFFSUIT = {
     ('A', 'K'), ('A', 'Q'), ('A', 'J'), ('A', 'T'), ('K', 'Q'),
+    ('7', '2'),
 }
 
 # ── GTO chart data (from preflop-viewer) ──────────────────────────────────────
@@ -71,6 +76,9 @@ RAISE_ACTIONS = frozenset({
     "threebet_value", "threebet_bluff",
     "fourbet_value", "fourbet_bluff",
 })
+
+# These hands are never auto-folded regardless of chart decision or missing chart.
+NEVER_FOLD = frozenset({"AA", "KK", "QQ", "JJ", "AKs", "AKo", "72s", "72o"})
 
 # ── Card parsing DOM maps ─────────────────────────────────────────────────────
 RANK_MAP = {
@@ -113,6 +121,7 @@ POS_MAPS: dict[int, dict[int, str]] = {
     7: {0:"BTN",1:"SB",2:"BB",3:"UTG",4:"LJ",5:"HJ",6:"CO"},
     8: {0:"BTN",1:"SB",2:"BB",3:"UTG",4:"UTG1",5:"LJ",6:"HJ",7:"CO"},
     9: {0:"BTN",1:"SB",2:"BB",3:"UTG",4:"UTG1",5:"UTG2",6:"LJ",7:"HJ",8:"CO"},
+    10:{0:"BTN",1:"SB",2:"BB",3:"UTG",4:"UTG1",5:"UTG2",6:"UTG3",7:"LJ",8:"HJ",9:"CO"},
 }
 
 
@@ -349,23 +358,27 @@ def get_gto_scenario(hero_pos: str, villain_pos: str | None,
         return None
 
     if facing == "unopened":
+        if hero_key == "bb":
+            # BB is last to act in an unraised pot — just check, no chart needed.
+            return "__bb_check__"
         key = f"rfi_{hero_key}"
         return key if key in CHART else None
 
     if facing == "limp":
-        # SB facing a limp is covered by sb_limp_vs_bb_raise (wrong direction)
-        # No general "vs limp" charts — fall back to RFI for iso-raise hands
+        # No general "vs limp" charts — fall back to RFI for iso-raise hands.
+        # BB vs limp: no chart in this dataset, alert manually.
         if hero_key == "bb":
-            # No BB vs limp chart in this dataset;
-            # use RFI as an approximation for iso-raise range
             return None
-        # For non-BB: iso-raise with your RFI range
         key = f"rfi_{hero_key}"
         return key if key in CHART else None
 
     villain_key = POS_KEY.get(villain_pos) if villain_pos else None
 
     if facing == "single_raise":
+        # SB facing a BB raise means SB limped and BB iso-raised.
+        if hero_key == "sb" and villain_key == "bb":
+            return "sb_limp_vs_bb_raise" if "sb_limp_vs_bb_raise" in CHART else None
+
         if villain_key:
             key = _FACING_RFI.get((hero_key, villain_key))
             if key:
@@ -423,18 +436,32 @@ def gto_alert(cards: list[str], position: str, villain_pos: str | None,
     """
     scenario  = get_gto_scenario(position, villain_pos, action)
     hk        = hand_key(cards)
-    decision  = CHART.get(scenario, {}).get(hk, "fold") if scenario else "fold"
     facing    = action.get("facing", "?").replace("_", " ")
     cards_str = "".join(cards)
     vs_str    = f"vs {facing}" + (f" ({villain_pos})" if villain_pos else "")
+
+    if scenario is None:
+        # No chart for this spot — never auto-fold, alert and hand off to human.
+        prefix = "🚨 PREMIUM — " if hk in NEVER_FOLD else "⚠️  "
+        msg = f"{prefix}NO CHART — act manually: {cards_str} {position} {vs_str}"
+        print(f"\n  {msg}\n")
+        if not dry_run:
+            _blare("No chart, act manually!")
+        return "no chart — manual"
+
+    if scenario == "__bb_check__":
+        # BB is last to act in an unraised pot — check, no sound/notification needed.
+        print(f"  check — {cards_str} BB (unraised pot)")
+        return "check"
+
+    decision  = CHART.get(scenario, {}).get(hk, "fold")
 
     if decision in RAISE_ACTIONS:
         label, emoji = _ACTION_LABELS.get(decision, ("RAISE", "🚀"))
         msg = f"{emoji} {label} — {cards_str} {position} {vs_str}"
         print(f"\n  {msg}\n")
         if not dry_run:
-            os.system("afplay /System/Library/Sounds/Glass.aiff &")
-            _notify(f"PokerNow — {label}", msg)
+            _blare(f"{label}! {label}!")
         return f"{label} {emoji}"
 
     if decision in ("call", "limp"):
@@ -442,9 +469,16 @@ def gto_alert(cards: list[str], position: str, villain_pos: str | None,
         msg = f"{emoji} {label} — {cards_str} {position} {vs_str}"
         print(f"\n  {msg}\n")
         if not dry_run:
-            os.system("afplay /System/Library/Sounds/Glass.aiff &")
-            _notify(f"PokerNow — {label}", msg)
+            _blare(f"{label}! {label}!")
         return f"{label} {emoji}"
+
+    # Safety net: never auto-fold premium hands regardless of chart decision.
+    if hk in NEVER_FOLD:
+        msg = f"🚨 PREMIUM — act manually (chart says fold): {cards_str} {position} {vs_str}"
+        print(f"\n  {msg}\n")
+        if not dry_run:
+            _blare("Premium hand! Act manually!")
+        return "premium — manual"
 
     # fold — GTO says fold for this hand/position/action
     do_fold(page, dry_run)
@@ -454,6 +488,7 @@ def gto_alert(cards: list[str], position: str, villain_pos: str | None,
 # ── Actions ───────────────────────────────────────────────────────────────────
 
 def do_fold(page, dry_run: bool) -> None:
+    _stop_blare()
     if dry_run:
         print("  [DRY-RUN] would click fold button via DOM")
         return
@@ -466,19 +501,52 @@ def do_fold(page, dry_run: bool) -> None:
     """)
 
 
-def _notify(title: str, message: str) -> None:
-    safe_title   = title.replace("'", "")
-    safe_message = message.replace("'", "")
-    os.system(f"osascript -e 'display notification \"{safe_message}\" with title \"{safe_title}\"'")
+_blare_proc: subprocess.Popen | None = None
+
+
+def _blare(spoken: str) -> None:
+    """LOUD attention-grabbing alarm — max volume klaxon + spoken alert,
+    looping in the background until _stop_blare() is called."""
+    global _blare_proc
+    _stop_blare()
+    safe = spoken.replace("'", "")
+    script = (
+        "osascript -e 'set volume output volume 100';"
+        " while true; do"
+        "   afplay /System/Library/Sounds/Submarine.aiff;"
+        f"  say -v Daniel '{safe}';"
+        " done"
+    )
+    _blare_proc = subprocess.Popen(
+        ["bash", "-c", script],
+        preexec_fn=os.setsid,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _stop_blare() -> None:
+    """Kill any running blare alarm. Safe to call when nothing is playing."""
+    global _blare_proc
+    if _blare_proc is None:
+        return
+    try:
+        os.killpg(os.getpgid(_blare_proc.pid), signal.SIGTERM)
+    except (ProcessLookupError, OSError):
+        pass
+    _blare_proc = None
+
+
+atexit.register(_stop_blare)
 
 
 def do_strong_hand_alert(cards: list[str], dry_run: bool) -> None:
     card_str = " ".join(cards)
     print(f"\n  🃏 STRONG HAND — PAY ATTENTION: {card_str}\n")
     if dry_run:
-        print("  [DRY-RUN] would send notification")
+        print("  [DRY-RUN] would blare alarm")
         return
-    _notify("PokerNow — Strong Hand!", f"Play this: {card_str}")
+    _blare("Strong hand! Play this hand!")
 
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
@@ -499,10 +567,10 @@ def run(dry_run: bool, gto: bool) -> None:
 
     with sync_playwright() as pw:
         try:
-            browser = pw.chromium.connect_over_cdp(CDP_URL)
+            browser = pw.chromium.connect_over_cdp(CDP_URL, timeout=8000)
         except Exception as exc:
             print(f"[ERROR] Cannot connect to Chrome: {exc}")
-            print("Make sure Chrome is running with --remote-debugging-port=9222")
+            print("Fix: quit Chrome fully, then run `pokernow`, wait 2s, then retry.")
             sys.exit(1)
 
         context = browser.contexts[0] if browser.contexts else None
@@ -534,19 +602,28 @@ def run(dry_run: bool, gto: bool) -> None:
                 continue
 
             if cards is None:
+                if no_cards_streak == 0:
+                    # Cards just disappeared — hand ended, kill any leftover alarm.
+                    _stop_blare()
                 no_cards_streak += 1
                 print(f"[loop {loop_count}] No cards visible — waiting …")
                 if no_cards_streak == 4:
-                    _notify("PokerNow — Check Cards", "Can't read your cards — act manually!")
+                    _blare("Check your cards! Act manually!")
                 prev_gto_hand = None
                 time.sleep(LOOP_INTERVAL)
                 continue
 
             no_cards_streak = 0
 
+            # New hand dealt (or cards reappeared) — stop any leftover alarm.
+            if prev_cards is not None and cards != prev_cards:
+                _stop_blare()
+
             # ── GTO branch ───────────────────────────────────────────────────
             if gto:
                 if not is_preflop(page):
+                    # Postflop — preflop alert no longer applies.
+                    _stop_blare()
                     print(f"[loop {loop_count}] Cards: {''.join(cards)} | postflop — standing by")
                     time.sleep(LOOP_INTERVAL)
                     continue
@@ -558,6 +635,8 @@ def run(dry_run: bool, gto: bool) -> None:
                         # Detect if hero has voluntarily put chips in (bet/call, not just a blind)
                         hero_bet = state.get("seatBets", {}).get(str(state["mySeat"]), 0)
                         if hero_bet > 1.1:
+                            if not player_acted_preflop:
+                                _stop_blare()
                             player_acted_preflop = True
                     else:
                         position, total_players = "??", 0
